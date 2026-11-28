@@ -639,7 +639,7 @@ function encode(img: Image, layout: Layout): Buffer {
   if (layout.trns) head.push(chunk('tRNS', layout.trns));
   const tail = chunk('IEND', new Uint8Array(0));
   let bestIdat: Buffer | null = null;
-  for (const mode of ['msad', 'fixed0']) {
+  for (const mode of ['msad']) {
     const filtered = filterRows(layout.rows, img.width, img.height, layout.bpp, mode);
     const idat = deflateSync(filtered, { level: 6, memLevel: 9 });
     if (!bestIdat || idat.length < bestIdat.length) bestIdat = idat;
@@ -672,7 +672,6 @@ function encodeRefined(img: Image, layout: Layout): Buffer {
     consider(filterRows(layout.rows, img.width, img.height, layout.bpp, 'fixed' + f));
   }
   consider(filterRows(layout.rows, img.width, img.height, layout.bpp, 'pairs'));
-  consider(filterBrute(layout.rows, img.width, img.height, layout.bpp));
   let bestIdat: Buffer | null = null;
   let bestFiltered: Buffer | null = null;
   for (const c of candidates) {
@@ -680,14 +679,6 @@ function encodeRefined(img: Image, layout: Layout): Buffer {
     if (!bestIdat || idat.length < bestIdat.length) {
       bestIdat = idat;
       bestFiltered = c.filtered;
-    }
-  }
-  if (bestFiltered && bestIdat!.length > 30000) {
-    try {
-      const opt = deflateOptimal(bestFiltered);
-      if (opt.length < bestIdat!.length && inflateSync(opt).equals(bestFiltered)) bestIdat = opt;
-    } catch {
-      // Keep the zlib result.
     }
   }
   return Buffer.concat([...head, chunk('IDAT', bestIdat!), tail]);
