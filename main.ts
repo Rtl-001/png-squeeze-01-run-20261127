@@ -29,6 +29,7 @@ interface Image {
 
 function decodePng(data: Uint8Array): Image {
   const sig = [137, 80, 78, 71, 13, 10, 26, 10];
+  if (data.length < sig.length) throw new Error('truncated PNG signature');
   for (let i = 0; i < 8; i++) if (data[i] !== sig[i]) throw new Error('bad PNG signature');
   let pos = 8;
   let width = 0;
@@ -38,36 +39,71 @@ function decodePng(data: Uint8Array): Image {
   let palette: Uint8Array | null = null;
   let trns: Uint8Array | null = null;
   const idat: Uint8Array[] = [];
-  while (pos < data.length) {
-    const len = (data[pos] << 24) | (data[pos + 1] << 16) | (data[pos + 2] << 8) | data[pos + 3];
+  let idatLength = 0;
+  let sawIHDR = false;
+  let sawIDAT = false;
+  let endedIDAT = false;
+  let sawIEND = false;
+  while (pos + 12 <= data.length) {
+    const len = data[pos] * 0x1000000 + (data[pos + 1] << 16) + (data[pos + 2] << 8) + data[pos + 3];
+    if (len > data.length - pos - 12) throw new Error('truncated PNG chunk');
     const type = String.fromCharCode(data[pos + 4], data[pos + 5], data[pos + 6], data[pos + 7]);
     const body = data.subarray(pos + 8, pos + 8 + len);
+    const expectedCrc = data[pos + 8 + len] * 0x1000000 + (data[pos + 9 + len] << 16) + (data[pos + 10 + len] << 8) + data[pos + 11 + len];
+    if (crc32(data, pos + 4, 4 + len) !== expectedCrc) throw new Error('bad PNG chunk CRC');
+    if (!sawIHDR && type !== 'IHDR') throw new Error('IHDR must be first');
+    if (sawIDAT && type !== 'IDAT') endedIDAT = true;
     if (type === 'IHDR') {
-      width = (body[0] << 24) | (body[1] << 16) | (body[2] << 8) | body[3];
-      height = (body[4] << 24) | (body[5] << 16) | (body[6] << 8) | body[7];
+      if (sawIHDR || len !== 13) throw new Error('invalid IHDR');
+      width = body[0] * 0x1000000 + (body[1] << 16) + (body[2] << 8) + body[3];
+      height = body[4] * 0x1000000 + (body[5] << 16) + (body[6] << 8) + body[7];
       bitDepth = body[8];
       colourType = body[9];
-      if (bitDepth !== 8 || body[12] !== 0) throw new Error('only 8-bit non-interlaced PNGs');
+      if (width < 1 || width > 1280 || height < 1 || height > 720) throw new Error('PNG dimensions exceed 1280x720');
+      if (bitDepth !== 8 || ![0, 2, 3, 4, 6].includes(colourType) || body[10] !== 0 || body[11] !== 0 || body[12] !== 0) {
+        throw new Error('unsupported PNG format');
+      }
+      sawIHDR = true;
     } else if (type === 'PLTE') {
+      if (palette || sawIDAT || len < 3 || len > 768 || len % 3 !== 0) throw new Error('invalid PLTE');
       palette = body;
     } else if (type === 'tRNS') {
+      if (trns || sawIDAT) throw new Error('invalid tRNS placement');
       trns = body;
     } else if (type === 'IDAT') {
+      if (endedIDAT) throw new Error('non-consecutive IDAT chunks');
+      sawIDAT = true;
+      idatLength += len;
       idat.push(body);
     } else if (type === 'IEND') {
+      if (len !== 0 || !sawIDAT) throw new Error('invalid IEND');
+      sawIEND = true;
+      pos += 12;
       break;
+    } else if ((data[pos + 4] & 0x20) === 0) {
+      throw new Error('unknown critical PNG chunk');
     }
     pos += 12 + len;
   }
-  const channels = colourType === 0 ? 1 : colourType === 2 ? 3 : colourType === 3 ? 1 : colourType === 4 ? 2 : 4;
+  if (!sawIEND || pos !== data.length) throw new Error('missing IEND or trailing PNG data');
+  if (colourType === 3 && !palette) throw new Error('indexed PNG is missing PLTE');
+  if (palette && colourType === 3 && trns && trns.length > palette.length / 3) throw new Error('invalid indexed tRNS');
+  if (trns && ((colourType === 0 && trns.length !== 2) || (colourType === 2 && trns.length !== 6) || ![0, 2, 3].includes(colourType))) {
+    throw new Error('invalid tRNS');
+  }
+  const channels = colourType === 0 || colourType === 3 ? 1 : colourType === 2 ? 3 : colourType === 4 ? 2 : 4;
   const stride = width * channels;
-  const raw = inflateSync(Buffer.concat(idat.map((b) => Buffer.from(b))));
+  const expectedRawLength = height * (stride + 1);
+  if (idatLength === 0) throw new Error('empty IDAT');
+  const raw = inflateSync(Buffer.concat(idat.map((b) => Buffer.from(b))), { maxOutputLength: expectedRawLength + 1 });
+  if (raw.length !== expectedRawLength) throw new Error('invalid PNG image data length');
   const rgba = new Uint8Array(width * height * 4);
   const prev = new Uint8Array(stride);
   const cur = new Uint8Array(stride);
   for (let y = 0; y < height; y++) {
     const rowOff = y * (stride + 1);
     const filter = raw[rowOff];
+    if (filter > 4) throw new Error('invalid PNG row filter');
     const src = raw.subarray(rowOff + 1, rowOff + 1 + stride);
     for (let x = 0; x < stride; x++) {
       const a = x >= channels ? cur[x - channels] : 0;
@@ -94,15 +130,17 @@ function decodePng(data: Uint8Array): Image {
         rgba[o] = cur[x * 3];
         rgba[o + 1] = cur[x * 3 + 1];
         rgba[o + 2] = cur[x * 3 + 2];
-        rgba[o + 3] = 255;
+        rgba[o + 3] = trns && trns[0] === 0 && trns[2] === 0 && trns[4] === 0 &&
+          cur[x * 3] === trns[1] && cur[x * 3 + 1] === trns[3] && cur[x * 3 + 2] === trns[5] ? 0 : 255;
       } else if (colourType === 0) {
         rgba[o] = rgba[o + 1] = rgba[o + 2] = cur[x];
-        rgba[o + 3] = 255;
+        rgba[o + 3] = trns && trns[0] === 0 && cur[x] === trns[1] ? 0 : 255;
       } else if (colourType === 4) {
         rgba[o] = rgba[o + 1] = rgba[o + 2] = cur[x * 2];
         rgba[o + 3] = cur[x * 2 + 1];
       } else {
         const idx = cur[x];
+        if (idx >= palette!.length / 3) throw new Error('palette index out of range');
         rgba[o] = palette![idx * 3];
         rgba[o + 1] = palette![idx * 3 + 1];
         rgba[o + 2] = palette![idx * 3 + 2];
